@@ -19,7 +19,7 @@ jobs:
   # A container job has its own cgroup, like a Kubernetes runner pod.
   container:
     runs-on: ubuntu-latest
-    container: node:24-slim
+    container: node:26-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
