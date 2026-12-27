@@ -20,7 +20,12 @@
     },
     {
       "description": "Actions that consumers run ship in the next release. This rule must follow the internal one to override it",
-      "matchFileNames": ["*/action.yml", ".github/workflows/bump.yaml"],
+      "matchFileNames": [
+        "*/action.yml",
+        ".github/workflows/bump.yaml",
+        ".github/workflows/pr-readiness.yml",
+        "pr-readiness/package.json"
+      ],
       "matchUpdateTypes": ["minor", "patch", "digest", "pin", "pinDigest"],
       "groupName": "shipped non-major"
     }

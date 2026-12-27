@@ -1,0 +1,194 @@
+# Reusable workflow: say in one comment whether a pull request is ready for review.
+#
+# See pr-readiness/README.md for the consumer recipe.
+#
+# The review job holds the model key and cannot write.
+# The verdict job can comment and never sees the key.
+
+name: PR readiness
+on:
+  workflow_call:
+    inputs:
+      authors:
+        description: |
+          JSON list of the logins whose pull requests are checked, e.g. '["octocat"]'.
+          Only these logins can start a check.
+        required: true
+        type: string
+      changelog:
+        description: |
+          Glob that one changed file must match, with {pr} standing for the pull request number,
+          e.g. "changelog/{pr}.*.md". Empty skips the changelog check.
+        required: false
+        type: string
+        default: ""
+      model:
+        description: "Anthropic model that reviews the code."
+        required: false
+        type: string
+        default: "claude-opus-5-6"
+      max-tokens:
+        description: "Most tokens one review may use, input and output together. A review that reaches it is incomplete."
+        required: false
+        type: number
+        default: 3000000
+      runs-on:
+        description: "Runner label for both jobs."
+        required: false
+        type: string
+        default: "ubuntu-latest"
+    secrets:
+      anthropic-api-key:
+        description: "Anthropic API key for the code review. Without it the verdict is never better than unknown."
+        required: false
+
+permissions: {}
+
+jobs:
+  review:
+    name: Review
+    if: >-
+      contains(fromJSON(inputs.authors), github.event.pull_request.user.login || github.event.issue.user.login) &&
+      contains(fromJSON(inputs.authors), github.triggering_actor) &&
+      ((github.event_name == 'pull_request' && !github.event.pull_request.draft) ||
+       (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.issue.state == 'open' &&
+        github.event.comment.body == '/ready-check'))
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      pull-requests: read
+    concurrency:
+      group: pr-readiness-review-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: true
+    outputs:
+      head: ${{ steps.pr.outputs.head }}
+      report: ${{ steps.pr.outputs.report }}
+      outcome: ${{ steps.review.outcome }}
+    steps:
+      - name: Resolve pull request
+        id: pr
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" > "${RUNNER_TEMP}/pr.json"
+          if [[ "$(jq -r '.head.repo.full_name' "${RUNNER_TEMP}/pr.json")" != "${GITHUB_REPOSITORY}" ]]; then
+            echo "::error::Pull requests from forks are not checked."
+            exit 1
+          fi
+          jq -r '"head=\(.head.sha)", "base=\(.base.ref)"' "${RUNNER_TEMP}/pr.json" >> "${GITHUB_OUTPUT}"
+          # Named after the attempt, so a re-run that fails early cannot reuse an older report.
+          echo "report=pr-readiness-review-${GITHUB_RUN_ATTEMPT}" >> "${GITHUB_OUTPUT}"
+          jq -r '("\(.title)\n\n\(.body // "")")[:4000]' "${RUNNER_TEMP}/pr.json" > "${RUNNER_TEMP}/background.md"
+
+      # The base branch is checked out, so a pull request cannot change the rules it is reviewed against.
+      - name: Check out the base branch with history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.pr.outputs.base }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: repo
+
+      - name: Check out the reviewer
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: pr-readiness
+          path: tool
+
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      # No install script runs, and every package must match its hash in the lockfile.
+      - name: Install Open Code Review
+        shell: bash
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix tool/pr-readiness
+
+      # A failed review still reaches the verdict, which reports it as unknown.
+      - name: Review the diff
+        id: review
+        shell: bash
+        working-directory: repo
+        timeout-minutes: 30
+        continue-on-error: true
+        env:
+          HEAD_SHA: ${{ steps.pr.outputs.head }}
+          MAX_TOKENS: ${{ inputs.max-tokens }}
+          OCR_NO_UPDATE: "1"
+          OCR_LLM_URL: https://api.anthropic.com
+          OCR_LLM_PROTOCOL: anthropic
+          OCR_LLM_MODEL: ${{ inputs.model }}
+          OCR_LLM_TOKEN: ${{ secrets.anthropic-api-key }}
+        run: |
+          set -euo pipefail
+          report="${RUNNER_TEMP}/review.json"
+          if [[ -z "${OCR_LLM_TOKEN}" ]]; then
+            echo '{"status": "failed", "message": "No Anthropic API key is set."}' > "${report}"
+            exit 0
+          fi
+          ../tool/pr-readiness/node_modules/.bin/ocr review \
+            --from HEAD --to "${HEAD_SHA}" \
+            --background-file "${RUNNER_TEMP}/background.md" \
+            --max-tokens-budget "${MAX_TOKENS}" \
+            --audience agent --format json > "${report}"
+
+      - name: Keep the review for the verdict
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.pr.outputs.report }}
+          path: ${{ runner.temp }}/review.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  verdict:
+    name: Verdict
+    needs: review
+    if: ${{ !cancelled() && needs.review.outputs.head != '' && needs.review.result != 'cancelled' }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      pull-requests: write
+      statuses: read
+    concurrency:
+      group: pr-readiness-verdict-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: true
+    steps:
+      - name: Check out the verdict script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: pr-readiness
+
+      - name: Fetch the review
+        id: report
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: ${{ needs.review.outputs.report }}
+          path: ${{ runner.temp }}
+
+      - name: Post the verdict
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+          HEAD_SHA: ${{ needs.review.outputs.head }}
+          OUTCOME: ${{ steps.report.outcome == 'success' && needs.review.outputs.outcome || 'failure' }}
+          CHANGELOG: ${{ inputs.changelog }}
+        run: |
+          python3 pr-readiness/readiness.py "${PR}" --head "${HEAD_SHA}" \
+            --review "${RUNNER_TEMP}/review.json" --review-outcome "${OUTCOME}" --changelog "${CHANGELOG}"
