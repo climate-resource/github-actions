@@ -12,7 +12,7 @@ on:
       authors:
         description: |
           JSON list of the logins whose pull requests are checked, e.g. '["octocat"]'.
-          Only these logins can ask for a check with a `/ready-check` comment.
+          Only these logins can start a check.
         required: true
         type: string
       changelog:
@@ -49,10 +49,10 @@ jobs:
     name: Review
     if: >-
       contains(fromJSON(inputs.authors), github.event.pull_request.user.login || github.event.issue.user.login) &&
+      contains(fromJSON(inputs.authors), github.event.sender.login) &&
       ((github.event_name == 'pull_request' && !github.event.pull_request.draft) ||
        (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.issue.state == 'open' &&
-        contains(fromJSON(inputs.authors), github.event.comment.user.login) &&
-        startsWith(github.event.comment.body, '/ready-check')))
+        github.event.comment.body == '/ready-check'))
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 45
     permissions:
@@ -63,6 +63,8 @@ jobs:
       cancel-in-progress: true
     outputs:
       head: ${{ steps.pr.outputs.head }}
+      report: ${{ steps.pr.outputs.report }}
+      outcome: ${{ steps.review.outcome }}
     steps:
       - name: Resolve pull request
         id: pr
@@ -78,6 +80,8 @@ jobs:
             exit 1
           fi
           jq -r '"head=\(.head.sha)", "base=\(.base.ref)"' "${RUNNER_TEMP}/pr.json" >> "${GITHUB_OUTPUT}"
+          # Named after the attempt, so a re-run that fails early cannot reuse an older report.
+          echo "report=pr-readiness-review-${GITHUB_RUN_ATTEMPT}" >> "${GITHUB_OUTPUT}"
           jq -r '("\(.title)\n\n\(.body // "")")[:4000]' "${RUNNER_TEMP}/pr.json" > "${RUNNER_TEMP}/background.md"
 
       # The base branch is checked out, so a pull request cannot change the rules it is reviewed against.
@@ -111,6 +115,7 @@ jobs:
 
       # A failed review still reaches the verdict, which reports it as unknown.
       - name: Review the diff
+        id: review
         shell: bash
         working-directory: repo
         timeout-minutes: 30
@@ -139,11 +144,10 @@ jobs:
       - name: Keep the review for the verdict
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: pr-readiness-review
+          name: ${{ steps.pr.outputs.report }}
           path: ${{ runner.temp }}/review.json
           if-no-files-found: warn
           retention-days: 14
-          overwrite: true
 
   verdict:
     name: Verdict
@@ -173,7 +177,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
         with:
-          name: pr-readiness-review
+          name: ${{ needs.review.outputs.report }}
           path: ${{ runner.temp }}
 
       - name: Post the verdict
@@ -182,7 +186,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number || github.event.issue.number }}
           HEAD_SHA: ${{ needs.review.outputs.head }}
+          OUTCOME: ${{ needs.review.outputs.outcome }}
           CHANGELOG: ${{ inputs.changelog }}
         run: |
           python3 pr-readiness/readiness.py "${PR}" --head "${HEAD_SHA}" \
-            --review "${RUNNER_TEMP}/review.json" --changelog "${CHANGELOG}"
+            --review "${RUNNER_TEMP}/review.json" --review-outcome "${OUTCOME}" --changelog "${CHANGELOG}"

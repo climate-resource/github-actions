@@ -58,8 +58,12 @@ jobs:
 ```
 
 A check runs when a listed author opens a pull request that is not a draft, marks one ready,
-or comments `/ready-check`, which also works on a draft.
-A later push does not start a new check. The comment names the commit it covers.
+or comments exactly `/ready-check`, which also works on a draft.
+The author and whoever starts the check must both be listed.
+
+- A later push does not start a new check. The comment names the commit it covers.
+- GitHub does not run `pull_request` workflows while a branch has conflicts. Comment `/ready-check` there instead.
+- Keep this in a workflow of its own, because the verdict ignores every job in the workflow it runs in.
 
 Repository-specific review rules go in `.opencodereview/rule.json`.
 They are read from the base branch, so a pull request cannot change the rules it is reviewed against.
@@ -76,3 +80,5 @@ The cap counts cached input, which costs far less than the rest.
 - The review job holds the API key and has read-only access. The job that comments never sees the key.
 - Code from the pull request is read but never run.
 - Pull requests from forks are refused.
+- Anyone who can push a branch to the repository can use the key, as with any Actions secret. Give the key a spend limit.
+- Use runners that start clean for each job, because both jobs run on the same label.

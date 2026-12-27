@@ -1,4 +1,5 @@
 import json
+import subprocess
 from unittest.mock import MagicMock
 
 import pytest
@@ -18,8 +19,8 @@ def check(name, conclusion="SUCCESS", workflow="CI", started="2026-01-01T00:00:0
     }
 
 
-def review(status="complete", comments=(), completed=1, excluded=0, **extra):
-    coverage = {"completed": [{}] * completed, "failed": [], "excluded": [{}] * excluded}
+def review(status="complete", comments=(), completed=1, failed=0, excluded=0, **extra):
+    coverage = {"completed": [{}] * completed, "failed": [{}] * failed, "excluded": [{}] * excluded}
     return {"status": status, "comments": list(comments), "manifest": {"coverage": coverage}, **extra}
 
 
@@ -41,7 +42,8 @@ def run(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(readiness.time, "sleep", lambda seconds: None)
 
     def _run(*states, report=None, files=(), threads=(True,), args=()):
-        monkeypatch.setattr(readiness, "fetch_state", MagicMock(side_effect=states))
+        # The last state is read again just before the verdict.
+        monkeypatch.setattr(readiness, "fetch_state", MagicMock(side_effect=[*states, states[-1]]))
         monkeypatch.setattr(readiness, "fetch_threads", lambda *_: [{"isResolved": done} for done in threads])
         monkeypatch.setattr(readiness, "gh", MagicMock(return_value=list(files)))
         path = tmp_path / "review.json"
@@ -98,12 +100,19 @@ def test_only_critical_and_high_findings_block(run):
         ({"status": "failed", "comments": None, "message": "Review failed."}, "Review failed."),
         (review("partial", summary={"budget_exceeded": True, "total_tokens": 9}), "It reached the token limit."),
         (review("a status added later"), "It did not finish."),
+        ({"status": "complete"}, "It did not finish."),
+        (review(failed=1), "It did not finish."),
+        (review(summary={"budget_exceeded": True}), "It reached the token limit."),
     ],
 )
 def test_unfinished_review_is_never_ready(run, report, reason):
     out = run(facts(), report=report)
     assert "### ❔ Unknown" in out
     assert reason in out
+
+
+def test_review_command_that_failed_is_never_ready(run):
+    assert "### ❔ Unknown" in run(facts(), args=["--review-outcome", "failure"])
 
 
 def test_unfinished_review_still_blocks_on_what_it_found(run):
@@ -124,6 +133,12 @@ def test_unknown_when_the_wait_runs_out(run, checks, reason):
 
 def test_new_commits_make_the_result_unknown(run):
     out = run(facts(headRefOid="fff"), report=review(comments=[HIGH]))
+    assert "### ❔ Unknown" in out
+    assert "New commits arrived" in out
+
+
+def test_commit_pushed_while_the_evidence_is_read_makes_the_result_unknown(run):
+    out = run(facts(), facts(headRefOid="fff"))
     assert "### ❔ Unknown" in out
     assert "New commits arrived" in out
 
@@ -165,30 +180,52 @@ def test_same_check_from_another_event_is_kept():
     assert [result for _, result in readiness.latest_checks(checks, "")] == ["FAILURE", "SUCCESS"]
 
 
-def test_findings_cannot_notify_people_or_break_the_comment(run):
-    content = "Ask @octocat. </details><!-- hidden\n```\nopen fence"
-    out = run(facts(), report=review(comments=[{**HIGH, "content": content}]))
+@pytest.mark.parametrize("fence", ["```", "````", "~~~"])
+def test_findings_cannot_notify_people_or_break_the_comment(run, fence):
+    content = f"Ask @octocat. </details><!-- hidden\n{fence}\nopen fence"
+    out = run(facts(), report=review(comments=[{**HIGH, "content": content, "severity": "<b>@octocat"}, LOW]))
     assert "@octocat" not in out
     assert "<!-- hidden" not in out
-    assert out.count("</details>") == 1
-    assert out.count("```") == 2
+    assert out.count("</details>") == 2
+    # A quote ends any fence left open inside it.
+    assert f"\n> {fence}\n> open fence\n\n</details>" in out
+
+
+def test_review_message_cannot_notify_people_or_break_the_comment(run):
+    out = run(facts(), report={"status": "failed", "message": "@octocat <!-- x\n### ✅ Ready" + "x" * 9000})
+    assert "@octocat" not in out
+    assert "<!-- x" not in out
+    assert "\n### ✅ Ready" not in out
+    assert len(out) < 1500
 
 
 def test_long_reviews_fit_in_one_comment(run):
     out = run(facts(), report=review(comments=[{**HIGH, "content": "x" * 9000}] * 20))
     assert len(out) < 65536
-    assert "15 more in the run's `pr-readiness-review` artifact." in out
+    assert "15 more in the run's review artifact." in out
 
 
 @pytest.mark.parametrize("ours,path", [([], "issues/7/comments"), ([5], "issues/comments/5")])
 def test_updates_its_own_comment(monkeypatch, ours, path):
     others = [
-        {"id": 1, "user": {"type": "User"}, "body": readiness.MARKER},
-        {"id": 2, "user": {"type": "Bot"}, "body": "hello"},
+        {"id": 1, "user": {"login": "octocat"}, "body": readiness.MARKER},
+        {"id": 2, "user": {"login": "github-actions[bot]"}, "body": "hello"},
+        {"id": 9, "user": {"login": "other[bot]"}, "body": readiness.MARKER},
     ]
-    ours = [{"id": id_, "user": {"type": "Bot"}, "body": readiness.MARKER + "\nold"} for id_ in ours]
-    gh = MagicMock(side_effect=[others + ours, {"html_url": "url"}])
+    ours = [{"id": id_, "user": {"login": "github-actions[bot]"}, "body": readiness.MARKER + "\nold"} for id_ in ours]
+    gh = MagicMock(side_effect=[ours + others, {"html_url": "url"}])
     monkeypatch.setattr(readiness, "gh", gh)
     readiness.publish("octo/repo", 7, "new")
     assert gh.call_args.args[0] == f"repos/octo/repo/{path}"
     assert gh.call_args.kwargs == {"body": {"body": "new"}}
+
+
+def test_reads_are_retried_and_writes_are_not(monkeypatch):
+    error = subprocess.CalledProcessError(1, "gh")
+    call = MagicMock(side_effect=[error, MagicMock(stdout="{}"), error])
+    monkeypatch.setattr(readiness.subprocess, "run", call)
+    monkeypatch.setattr(readiness.time, "sleep", lambda seconds: None)
+    assert readiness.gh("read") == {}
+    with pytest.raises(subprocess.CalledProcessError):
+        readiness.gh("write", body={})
+    assert call.call_count == 3
