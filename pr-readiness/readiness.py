@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 
 MARKER = "<!-- pr-readiness -->"
@@ -17,6 +18,7 @@ BLOCKED, UNKNOWN, PASSED = "❌", "❔", "✅"
 SEVERITIES = ("critical", "high", "medium", "low")
 BLOCKING = ("critical", "high")
 PASSING = ("SUCCESS", "NEUTRAL", "SKIPPED")
+OVERSIZED = ("too_large", "snapshot_size_limit")
 # GitHub rejects a comment above 65536 characters.
 FINDINGS_LIMIT = 50_000
 POLL_SECONDS = 30
@@ -24,18 +26,21 @@ POLL_SECONDS = 30
 STATE = """
 query($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
   repository(owner: $owner, name: $repo) { pullRequest(number: $number) {
-    state headRefOid mergeable
+    state headRefOid mergeable changedFiles
     latestOpinionatedReviews(first: 100) { nodes { state author { login } } }
-    commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100, after: $endCursor) {
-      pageInfo { hasNextPage endCursor }
-      nodes {
-        ... on CheckRun {
-          name status conclusion startedAt
-          checkSuite { workflowRun { event workflow { name } } }
+    commits(last: 1) { nodes { commit {
+      checkSuites(first: 100) { nodes { status workflowRun { workflow { name } } } }
+      statusCheckRollup { contexts(first: 100, after: $endCursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          ... on CheckRun {
+            name status conclusion startedAt
+            checkSuite { workflowRun { event workflow { name } } }
+          }
+          ... on StatusContext { context state }
         }
-        ... on StatusContext { context state }
-      }
-    } } } } }
+      } }
+    } } }
   } }
 }"""
 THREADS = """
@@ -77,33 +82,46 @@ def query(text, repository, number):
 
 def fetch_state(repository, number):
     pages = query(STATE, repository, number)
-    rollups = [page["commits"]["nodes"][0]["commit"]["statusCheckRollup"] for page in pages]
-    return {**pages[0], "checks": [check for rollup in rollups if rollup for check in rollup["contexts"]["nodes"]]}
+    commits = [page["commits"]["nodes"][0]["commit"] for page in pages]
+    rollups = [commit["statusCheckRollup"] for commit in commits]
+    return {
+        **pages[-1],
+        "checks": [check for rollup in rollups if rollup for check in rollup["contexts"]["nodes"]],
+        "suites": commits[-1]["checkSuites"]["nodes"],
+    }
 
 
 def fetch_threads(repository, number):
     return [thread for page in query(THREADS, repository, number) for thread in page["reviewThreads"]["nodes"]]
 
 
-def latest_checks(checks, own_workflow):
+def latest_checks(checks, suites, own_workflow):
     """List each check with its newest result, None while it runs, without this workflow's own jobs."""
     newest = {}
     for check in checks:
         if "context" in check:
-            name, event, started = check["context"], "", ""
+            name, source, started = check["context"], "status", ""
             result = None if check["state"] in ("PENDING", "EXPECTED") else check["state"]
         else:
             run = (check.get("checkSuite") or {}).get("workflowRun")
             if run and run["workflow"]["name"] == own_workflow:
                 continue
             name = f"{run['workflow']['name']} / {check['name']}" if run else check["name"]
-            event = run["event"] if run else ""
+            source = run["event"] if run else ""
             # A queued check has no start time, and is newer than any that has one.
             started = check["startedAt"] or "9999"
             result = check["conclusion"] if check["status"] == "COMPLETED" else None
-        if started >= newest.get((name, event), ("", None))[0]:
-            newest[name, event] = (started, result)
-    return [(name, result) for (name, _), (_, result) in newest.items()]
+        if started >= newest.get((name, source), ("", None))[0]:
+            newest[name, source] = (started, result)
+    results = [(name, result) for (name, _), (_, result) in newest.items()]
+    # A job has no check until the jobs it needs are done, but its workflow is already unfinished.
+    unfinished = {
+        s["workflowRun"]["workflow"]["name"] for s in suites if s["workflowRun"] and s["status"] != "COMPLETED"
+    }
+    for workflow in sorted(unfinished - {own_workflow}):
+        if not any(result is None and name.startswith(f"{workflow} / ") for name, result in results):
+            results.append((workflow, None))
+    return results
 
 
 def names(items):
@@ -115,28 +133,37 @@ def plural(count, noun):
     return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
 
 
-def judge_review(review, outcome):
+def review_gap(review, outcome, coverage):
+    """Say why the review is incomplete, or return None when it covered all it should."""
     status = review.get("status")
-    budget_exceeded = (review.get("summary") or {}).get("budget_exceeded")
-    if status == "skipped" and outcome == "success":
-        return PASSED, "Code review skipped, because no changed file is a type it covers"
+    if (review.get("summary") or {}).get("budget_exceeded"):
+        return "It reached the token limit."
+    if any(warning.get("type") == "review_limit_reached" for warning in review.get("warnings") or []):
+        return "It reached a limit on some files."
+    oversized = [f["path"] for f in coverage.get("excluded") or [] if f.get("exclude_reason") in OVERSIZED]
+    if oversized:
+        return f"Too large to review: {names(oversized)}."
+    finished = status == "skipped" or (status == "complete" and coverage.get("completed"))
+    if finished and outcome == "success" and not coverage.get("failed"):
+        return None
+    if status == "complete" or not review.get("message"):
+        return "It did not finish."
+    return defuse(" ".join(review["message"].split())[:300])
+
+
+def judge_review(review, outcome, changed_files):
     coverage = (review.get("manifest") or {}).get("coverage") or {}
-    counts = {key: len(coverage.get(key) or []) for key in ("completed", "failed", "excluded")}
-    covered = f"{counts['completed']} of {plural(sum(counts.values()), 'changed file')} covered"
     blocking = sum(finding.get("severity") in BLOCKING for finding in review.get("comments") or [])
-    found = f"{plural(blocking, 'critical or high finding')}" if blocking else "no critical or high findings"
-    whole = counts["completed"] and not counts["failed"] and not budget_exceeded
-    if status == "complete" and outcome == "success" and whole:
-        return (BLOCKED if blocking else PASSED), f"Code review: {found} ({covered})"
-    if budget_exceeded:
-        reason = "It reached the token limit."
-    elif status == "complete" or not review.get("message"):
-        reason = "It did not finish."
-    else:
-        reason = defuse(" ".join(review["message"].split())[:300])
-    if blocking:
-        return BLOCKED, f"Code review: {found}, and the review is incomplete. {reason}"
-    return UNKNOWN, f"Code review is incomplete. {reason}"
+    found = plural(blocking, "critical or high finding") if blocking else "no critical or high findings"
+    gap = review_gap(review, outcome, coverage)
+    if gap and blocking:
+        return BLOCKED, f"Code review: {found}, and the review is incomplete. {gap}"
+    if gap:
+        return UNKNOWN, f"Code review is incomplete. {gap}"
+    if review["status"] == "skipped":
+        found = "nothing to review"
+    covered = f"{len(coverage.get('completed') or [])} of {plural(changed_files, 'changed file')} covered"
+    return (BLOCKED if blocking else PASSED), f"Code review: {found} ({covered})"
 
 
 def judge_checks(checks):
@@ -187,9 +214,9 @@ def render_finding(finding, blob_url):
         place += f":{start}"
         anchor = f"#L{start}-L{end}" if end > start else f"#L{start}"
     content = defuse(finding["content"].strip())
-    title = re.split(r"(?<=[.!?])\s|\n", content, maxsplit=1)[0].replace("`", "")
+    title = re.split(r"(?<=[.!?])\s|[\r\n]", content, maxsplit=1)[0].replace("`", "")
     title = title if len(title) <= 160 else title[:157] + "..."
-    link = f'<a href="{html.escape(blob_url + finding["path"] + anchor)}"><code>{html.escape(place)}</code></a>'
+    link = f'<a href="{html.escape(blob_url + urllib.parse.quote(finding["path"]) + anchor)}"><code>{html.escape(place)}</code></a>'
     # A quote ends any code fence the content leaves open.
     quote = "\n".join(f"> {line}" for line in content.splitlines())
     return f"<details><summary><b>{severity.capitalize()}</b> {link} {html.escape(title)}</summary>\n\n{quote}\n\n</details>"
@@ -261,30 +288,33 @@ def main(argv=None):
     deadline = time.monotonic() + args.wait_minutes * 60
     while True:
         facts = fetch_state(repository, args.number)
-        if facts["state"] != "OPEN":
-            print(f"Pull request {args.number} is {facts['state'].lower()}, so there is nothing to say.")
-            return 0
-        moved = facts["headRefOid"] != args.head
-        checks = latest_checks(facts["checks"], own_workflow)
+        checks = latest_checks(facts["checks"], facts["suites"], own_workflow)
         settled = facts["mergeable"] != "UNKNOWN" and checks and all(result for _, result in checks)
-        if moved or settled or time.monotonic() >= deadline:
+        stale = facts["state"] != "OPEN" or facts["headRefOid"] != args.head
+        if stale or settled or time.monotonic() >= deadline:
             break
         time.sleep(POLL_SECONDS)
 
+    threads = fetch_threads(repository, args.number)
+    files = gh(f"repos/{repository}/pulls/{args.number}/files", "--paginate") if args.changelog else []
+    # Read last, so the verdict sees a push or a failure that arrived during the reads above.
+    facts = fetch_state(repository, args.number)
+    if facts["state"] != "OPEN":
+        print(f"Pull request {args.number} is {facts['state'].lower()}, so there is nothing to say.")
+        return 0
+
     review = read_review(args.review)
-    if not moved:
+    if facts["headRefOid"] != args.head:
+        results = [(UNKNOWN, f"New commits arrived during the check, which covered {args.head[:7]}")]
+    else:
         results = [
-            judge_review(review, args.review_outcome),
-            judge_checks(checks),
+            judge_review(review, args.review_outcome, facts["changedFiles"]),
+            judge_checks(latest_checks(facts["checks"], facts["suites"], own_workflow)),
             judge_conflicts(facts["mergeable"]),
-            *judge_reviewers(fetch_threads(repository, args.number), facts["latestOpinionatedReviews"]["nodes"]),
+            *judge_reviewers(threads, facts["latestOpinionatedReviews"]["nodes"]),
         ]
         if args.changelog:
-            files = gh(f"repos/{repository}/pulls/{args.number}/files", "--paginate")
             results.append(judge_changelog(args.changelog, args.number, files))
-        moved = fetch_state(repository, args.number)["headRefOid"] != args.head
-    if moved:
-        results = [(UNKNOWN, f"New commits arrived during the check, which covered {args.head[:7]}")]
 
     body = render(
         results,

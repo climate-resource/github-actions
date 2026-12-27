@@ -16,7 +16,7 @@ The verdict is advice. The workflow passes whatever it says, so do not make it a
 
 | Check            | Blocks when                                                          | Unknown when                                    |
 | ---------------- | -------------------------------------------------------------------- | ----------------------------------------------- |
-| Code review      | There is a critical or high finding                                  | The review failed, was cut short or had no key  |
+| Code review      | There is a critical or high finding                                  | The review failed, hit a limit or had no key    |
 | Other checks     | One did not pass                                                     | One still runs after 30 minutes, or none ran     |
 | Merge conflicts  | The branch conflicts with its base                                   | GitHub has not worked it out                    |
 | Reviewers        | A review thread is unresolved, or a reviewer's change request stands | Never                                           |
@@ -59,7 +59,7 @@ jobs:
 
 A check runs when a listed author opens a pull request that is not a draft, marks one ready,
 or comments exactly `/ready-check`, which also works on a draft.
-The author and whoever starts the check must both be listed.
+The author and whoever starts or re-runs the check must both be listed.
 
 - A later push does not start a new check. The comment names the commit it covers.
 - GitHub does not run `pull_request` workflows while a branch has conflicts. Comment `/ready-check` there instead.
@@ -67,6 +67,8 @@ The author and whoever starts the check must both be listed.
 
 Repository-specific review rules go in `.opencodereview/rule.json`.
 They are read from the base branch, so a pull request cannot change the rules it is reviewed against.
+The reviewer also leaves out any file the pull request's own `.gitignore` matches.
+Such a file still counts as changed in the comment.
 
 ## Cost
 
