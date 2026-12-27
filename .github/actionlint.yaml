@@ -1,3 +1,8 @@
 self-hosted-runner:
   labels:
     - gus-small
+paths:
+  .github/workflows/pr-readiness.yml:
+    ignore:
+      # actionlint 1.7.12 does not know these properties of the job context.
+      - 'property "workflow_(repository|sha)" is not defined'

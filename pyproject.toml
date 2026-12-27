@@ -16,7 +16,7 @@ dev = [
 testpaths = ["tests"]
 # tests/conftest.py loads bump-version/bump.py by path; importing it as
 # `from conftest import bump` needs the tests directory on sys.path.
-pythonpath = ["tests"]
+pythonpath = ["tests", "pr-readiness"]
 
 [tool.towncrier]
 filename = "CHANGELOG.md"

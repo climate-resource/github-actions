@@ -19,8 +19,9 @@ Reusable GitHub Actions and workflows for Climate Resource repositories.
 | Workflow                                                       | Trigger         | Description                                                              |
 | -------------------------------------------------------------- | --------------- | ------------------------------------------------------------------------ |
 | [`.github/workflows/bump.yaml`](./.github/workflows/bump.yaml) | `workflow_call` | Bump version, update changelog, tag, push, and draft the GitHub release. |
+| [`.github/workflows/pr-readiness.yml`](./.github/workflows/pr-readiness.yml) | `workflow_call` | Say in one comment whether a pull request is ready for review. See [pr-readiness](./pr-readiness). |
 
-The reusable workflow runs the bump and the draft release in a single
+The bump workflow runs the bump and the draft release in a single
 `workflow_dispatch` so consumers only ever wire one workflow. The composite
 actions remain available for repos that need to build their own flow.
 
@@ -42,7 +43,7 @@ jobs:
     uses: climate-resource/github-actions/.github/workflows/bump.yaml@v1
 ```
 
-## Consumer recipe
+## Consumer recipe: bump
 
 `.github/workflows/bump.yaml` in the consumer repo:
 
@@ -114,7 +115,7 @@ jobs:
 
 ### When do I need a PAT?
 
-The reusable workflow uses the built-in `GITHUB_TOKEN` by default, so no secret needs to be wired up.
+The bump workflow uses the built-in `GITHUB_TOKEN` by default, so no secret needs to be wired up.
 Pass `secrets: token: ${{ secrets.PERSONAL_ACCESS_TOKEN }}` only when:
 
 - `main` has branch protection that blocks pushes from `github-actions[bot]`.
